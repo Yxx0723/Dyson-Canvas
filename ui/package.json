@@ -1,0 +1,35 @@
+{
+  "name": "openlicensd-ui",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "npm@12.0.2",
+  "scripts": {
+    "dev": "nuxt dev",
+    "build": "nuxt generate",
+    "generate": "nuxt generate",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare",
+    "lint": "eslint .",
+    "test:e2e": "playwright test",
+    "test:e2e:install": "playwright install chromium"
+  },
+  "dependencies": {
+    "@iconify-json/lucide": "^1.2.127",
+    "@nuxt/ui": "^4.0.0",
+    "nuxt": "^4.0.0",
+    "vue": "^3.5.13",
+    "vue-router": "^5.0.0"
+  },
+  "devDependencies": {
+    "@nuxt/eslint": "^1.2.0",
+    "@playwright/test": "^1.55.0",
+    "typescript": "^7.0.0"
+  },
+  "overrides": {
+    "@nuxt/ui": {
+      "typescript": "$typescript"
+    },
+    "ts-api-utils": "3.0.0-rc.1"
+  }
+}

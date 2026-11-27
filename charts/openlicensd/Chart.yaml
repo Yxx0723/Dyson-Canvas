@@ -1,0 +1,20 @@
+apiVersion: v2
+name: openlicensd
+description: Open source license server for creating and validating license keys
+type: application
+# Placeholder; release.yml stamps version/appVersion from the git tag (strip leading v).
+version: 0.0.0-dev
+appVersion: "0.0.0-dev"
+license: Apache-2.0
+keywords:
+  - license
+  - licensing
+  - kubernetes
+home: https://github.com/alvarorg14/openlicensd
+sources:
+  - https://github.com/alvarorg14/openlicensd
+maintainers:
+  - name: alvarorg14
+    url: https://github.com/alvarorg14
+annotations:
+  artifacthub.io/license: Apache-2.0

@@ -1,0 +1,74 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommits",
+    ":dependencyDashboard",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "packageRules": [
+    {
+      "description": "Stay on Go 1.26 until a coordinated minor upgrade",
+      "matchDatasources": ["golang-version", "docker"],
+      "matchPackageNames": ["go", "golang"],
+      "matchUpdateTypes": ["minor", "major"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["server/**"],
+      "labels": ["dependencies"]
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["sdk/go/**"],
+      "labels": ["dependencies"]
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchFileNames": ["ui/**"],
+      "labels": ["dependencies"]
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchFileNames": ["docs/**"],
+      "labels": ["dependencies"]
+    },
+    {
+      "matchManagers": ["dockerfile"],
+      "labels": ["dependencies"]
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "labels": ["ci"]
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDepNames": [
+        "@redocly/cli",
+        "anchore/syft",
+        "golangci/golangci-lint",
+        "goreleaser/goreleaser",
+        "golang.org/x/vuln",
+        "sigstore/cosign"
+      ],
+      "labels": ["ci"]
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^Makefile$/",
+        "/^\\.github/workflows/.+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+[A-Z_]+ \\?= (?<currentValue>\\S+)",
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+version: (?<currentValue>\\S+)",
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+syft-version: (?<currentValue>\\S+)",
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+cosign-release: (?<currentValue>\\S+)",
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+run: npx @redocly/cli@(?<currentValue>\\S+)"
+      ]
+    }
+  ]
+}

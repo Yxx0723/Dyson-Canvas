@@ -1,0 +1,3203 @@
+openapi: 3.1.0
+info:
+  title: OpenLicensd API
+  description: |
+    HTTP API for OpenLicensd — an open source license server for creating and validating license keys.
+
+    From v1.0.0, the `/api/v1` contract follows Semantic Versioning as defined in COMPATIBILITY.md
+    (https://github.com/alvarorg14/openlicensd/blob/main/COMPATIBILITY.md).
+
+    Admin endpoints accept either a session cookie (from `POST /api/v1/auth/login` or OIDC SSO) or a
+    scoped API token via `Authorization: Bearer <token>`. Session-based unsafe methods also require
+    the `X-CSRF-Token` header matching the `openlicensd_csrf` cookie; Bearer requests do not use CSRF.
+    API token management (`/api/v1/api-tokens`) requires a session cookie (admin role).
+    Public endpoints (`/validate`, `/registry-credentials`, `/auth/login`, OIDC login/callback) do not require authentication.
+    Unauthenticated endpoints are rate limited per client IP; authenticated admin endpoints are rate limited per user session or API token. Configure `OPENLICENSD_TRUSTED_PROXIES` behind a reverse proxy.
+    Request bodies are capped by `OPENLICENSD_REQUEST_BODY_MAX_BYTES` (default `1048576`); oversized bodies return `413` with `{"error":"request body too large"}`.
+    API requests are bounded by `OPENLICENSD_REQUEST_TIMEOUT_SECONDS` (default `30`; `0` disables); exceeded deadlines return `504` with `{"error":"request timeout"}`.
+
+    All responses include browser security headers: `Content-Security-Policy`, `X-Frame-Options`,
+    and `X-Content-Type-Options`. When `OPENLICENSD_COOKIE_SECURE=true`, responses also include
+    `Strict-Transport-Security`.
+
+    The `/api/v1/registry-credentials` endpoint is only available when
+    `OPENLICENSD_HARBOR_ENABLED=true` on the server.
+
+    ## Role-based access control
+
+    Authenticated endpoints enforce one of three roles. Insufficient role returns `403` with
+    `{"error":"forbidden"}`.
+
+    | Role | Permissions |
+    |------|-------------|
+    | `admin` | Full access including user management |
+    | `operator` | Create, update, and delete licenses, products, and policies |
+    | `viewer` | Read-only access to licenses, products, and policies |
+
+    Any authenticated user (any role) may call `/api/v1/auth/me`. Session users may also call
+    `/api/v1/auth/logout` and `/api/v1/auth/password` (not available for API token authentication).
+  version: 0.0.0-dev
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+  contact:
+    name: OpenLicensd
+    url: https://github.com/alvarorg14/openlicensd
+
+servers:
+  - url: http://localhost:8080
+    description: Local development
+  - url: https://openlicensd.example.com
+    description: Production
+
+tags:
+  - name: Health
+    description: Liveness and readiness probes
+  - name: Auth
+    description: Admin authentication and session management
+  - name: Users
+    description: User management (admin only)
+  - name: API Tokens
+    description: API token management for machine-to-machine access (admin session only)
+  - name: Audit Log
+    description: Append-only audit trail of admin mutations (admin only)
+  - name: Products
+    description: Product management
+  - name: Policies
+    description: Policy management
+  - name: Licenses
+    description: License management
+  - name: Machines
+    description: License device activation management
+  - name: Validation
+    description: Public license validation
+  - name: Registry
+    description: Harbor registry credentials (optional, public)
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      description: Returns 200 when the HTTP server is accepting requests. Does not check external dependencies; use `/readyz` for database readiness.
+      operationId: healthz
+      responses:
+        "200":
+          description: Server is alive (no dependency checks)
+      security: []
+
+  /readyz:
+    get:
+      tags: [Health]
+      summary: Readiness probe
+      description: Pings PostgreSQL via the connection pool (2-second timeout). Returns 503 when the database is unreachable.
+      operationId: readyz
+      responses:
+        "200":
+          description: Server is ready (database reachable)
+        "503":
+          description: Database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: database unavailable
+      security: []
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Admin login
+      operationId: login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "400":
+          description: Invalid request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Local login is disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security: []
+
+  /api/v1/auth/providers:
+    get:
+      tags: [Auth]
+      summary: List enabled login methods
+      operationId: listAuthProviders
+      responses:
+        "200":
+          description: Enabled authentication providers
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthProviders"
+      security: []
+
+  /api/v1/auth/oidc/login:
+    get:
+      tags: [Auth]
+      summary: Start OIDC login
+      description: Redirects to the configured identity provider. Only available when `OPENLICENSD_OIDC_ENABLED=true`.
+      operationId: oidcLogin
+      parameters:
+        - name: return_to
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Relative path to redirect after successful login (default `/licenses`)
+      responses:
+        "302":
+          description: Redirect to identity provider
+        "404":
+          description: OIDC is not enabled
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+      security: []
+
+  /api/v1/auth/oidc/callback:
+    get:
+      tags: [Auth]
+      summary: OIDC callback
+      description: Handles the authorization code callback from the identity provider. Requires `email_verified=true` in the ID token before provisioning. Sets session cookies and redirects into the app.
+      operationId: oidcCallback
+      responses:
+        "302":
+          description: Redirect to app or login page on failure
+        "404":
+          description: OIDC is not enabled
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+      security: []
+
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: Get current user
+      description: |
+        Returns the authenticated principal.
+
+        With a session cookie, returns the current user profile. With a Bearer API token,
+        returns the token identity (name, role, and token id).
+
+        **Required role:** any authenticated user (`admin`, `operator`, or `viewer`).
+      operationId: getCurrentUser
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Current user profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CurrentUser"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Log out
+      description: |
+        Revokes the current session and clears session cookies.
+
+        **Required role:** any authenticated user (`admin`, `operator`, or `viewer`).
+        **Authentication:** session cookie only (not Bearer tokens).
+      operationId: logout
+      security:
+        - sessionAuth: []
+      responses:
+        "204":
+          description: Logged out successfully
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not available for API token authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: not available for api token authentication
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/auth/password:
+    post:
+      tags: [Auth]
+      summary: Change own password
+      description: |
+        Changes the password for the currently authenticated user. Requires the current
+        password. Only available for accounts with a local password (`has_password: true`).
+        On success, all other sessions for the user are revoked; the current session
+        remains valid.
+
+        **Required role:** any authenticated user (`admin`, `operator`, or `viewer`).
+        **Authentication:** session cookie only (not Bearer tokens).
+      operationId: changeOwnPassword
+      security:
+        - sessionAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangePasswordRequest"
+      responses:
+        "204":
+          description: Password changed successfully
+        "400":
+          description: Invalid request (wrong current password, password too short, or account has no local password)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not available for API token authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: not available for api token authentication
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/users:
+    get:
+      tags: [Users]
+      summary: List users
+      description: |
+        **Required role:** `admin`.
+      operationId: listUsers
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/UserSort"
+        - $ref: "#/components/parameters/Order"
+      responses:
+        "200":
+          description: Paginated list of users
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedUsers"
+        "400":
+          description: Invalid list parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    post:
+      tags: [Users]
+      summary: Create a user
+      description: |
+        Creates a local user with a bcrypt-hashed password.
+
+        **Required role:** `admin`.
+      operationId: createUser
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUserRequest"
+      responses:
+        "201":
+          description: User created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          description: Invalid request body (missing email, name, or password; invalid role; or password too short)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/users/{id}:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+
+    get:
+      tags: [Users]
+      summary: Get a user
+      description: |
+        **Required role:** `admin`.
+
+        Returns a single user by ID. Password hashes are never included.
+      operationId: getUser
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: User details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          description: Invalid user ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    patch:
+      tags: [Users]
+      summary: Update a user
+      description: |
+        Updates a user's email, name, and role. Demoting the last enabled admin
+        is rejected with `400` (`cannot demote the last admin`), including when
+        the caller authenticates with an admin API token. Email and name updates
+        that keep `role=admin` are allowed.
+
+        **Required role:** `admin`.
+      operationId: updateUser
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserRequest"
+      responses:
+        "200":
+          description: User updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          description: Invalid user ID, request body (missing email, name, or invalid role), or cannot demote the last admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    delete:
+      tags: [Users]
+      summary: Delete a user
+      description: |
+        Permanently deletes a user. Cannot delete your own account. Deleting the
+        last enabled admin is rejected with `400` (`cannot delete the last admin`),
+        including when the caller authenticates with an admin API token.
+
+        **Required role:** `admin`.
+      operationId: deleteUser
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: User deleted
+        "400":
+          description: Invalid user ID, cannot delete your own account, or cannot delete the last admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/users/{id}/password:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+
+    patch:
+      tags: [Users]
+      summary: Set user password
+      description: |
+        Sets or resets the password for a user (admin action). Does not require the current
+        password. Minimum length is 8 characters. On success, all active sessions for the
+        user are revoked.
+
+        **Required role:** `admin`.
+      operationId: setUserPassword
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetUserPasswordRequest"
+      responses:
+        "204":
+          description: Password set successfully
+        "400":
+          description: Invalid user ID, missing password, or password too short
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/users/{id}/disable:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+
+    patch:
+      tags: [Users]
+      summary: Disable a user
+      description: |
+        Disables a user account and revokes all of their sessions. Cannot disable
+        your own account. Disabling the last enabled admin is rejected with `400`
+        (`cannot disable the last admin`), including when the caller authenticates
+        with an admin API token.
+
+        **Required role:** `admin`.
+      operationId: disableUser
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: User disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          description: Invalid user ID, cannot disable your own account, or cannot disable the last admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/users/{id}/enable:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+
+    patch:
+      tags: [Users]
+      summary: Enable a user
+      description: |
+        Re-enables a disabled user and clears failed-login lockout counters.
+
+        **Required role:** `admin`.
+      operationId: enableUser
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: User enabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          description: Invalid user ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/api-tokens:
+    get:
+      tags: [API Tokens]
+      summary: List API tokens
+      description: |
+        **Required role:** `admin`. **Authentication:** session cookie only (not Bearer tokens).
+
+        Returns paginated API tokens including revoked tokens.
+      operationId: listAPITokens
+      security:
+        - sessionAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/ApiTokenSort"
+        - $ref: "#/components/parameters/Order"
+      responses:
+        "200":
+          description: Paginated list of API tokens
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedApiTokens"
+        "400":
+          description: Invalid list parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    post:
+      tags: [API Tokens]
+      summary: Create an API token
+      description: |
+        Creates a scoped API token. The raw token value is returned exactly once in the response.
+
+        **Required role:** `admin`. **Authentication:** session cookie only (not Bearer tokens).
+      operationId: createAPIToken
+      security:
+        - sessionAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateApiTokenRequest"
+      responses:
+        "201":
+          description: API token created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiTokenWithSecret"
+        "400":
+          description: Invalid request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/api-tokens/{id}/revoke:
+    parameters:
+      - $ref: "#/components/parameters/ApiTokenId"
+
+    patch:
+      tags: [API Tokens]
+      summary: Revoke an API token
+      description: |
+        Revokes an API token. Revoked tokens remain listed but cannot authenticate.
+
+        **Required role:** `admin`. **Authentication:** session cookie only (not Bearer tokens).
+      operationId: revokeAPIToken
+      security:
+        - sessionAuth: []
+      responses:
+        "200":
+          description: API token revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiToken"
+        "400":
+          description: Invalid API token ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/api-tokens/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ApiTokenId"
+
+    delete:
+      tags: [API Tokens]
+      summary: Delete an API token
+      description: |
+        Permanently deletes an API token record.
+
+        **Required role:** `admin`. **Authentication:** session cookie only (not Bearer tokens).
+      operationId: deleteAPIToken
+      security:
+        - sessionAuth: []
+      responses:
+        "204":
+          description: API token deleted
+        "400":
+          description: Invalid API token ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/audit-events:
+    get:
+      tags: [Audit Log]
+      summary: List audit events
+      description: |
+        Returns a paginated, append-only audit trail of successful admin mutations.
+
+        **Required role:** `admin`. Accepts session cookie or Bearer API token.
+
+        Filter by `action`, `resource_type`, `actor_user_id`, `from`, and `to` (RFC3339 timestamps).
+      operationId: listAuditEvents
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/AuditEventSort"
+        - $ref: "#/components/parameters/Order"
+        - $ref: "#/components/parameters/AuditEventAction"
+        - $ref: "#/components/parameters/AuditEventResourceType"
+        - $ref: "#/components/parameters/AuditEventActorUserID"
+        - $ref: "#/components/parameters/AuditEventFrom"
+        - $ref: "#/components/parameters/AuditEventTo"
+      responses:
+        "200":
+          description: Paginated list of audit events
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedAuditEvents"
+        "400":
+          description: Invalid list parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/products:
+    get:
+      tags: [Products]
+      summary: List products
+      description: |
+        **Required role:** `viewer`, `operator`, or `admin`.
+      operationId: listProducts
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/ProductSort"
+        - $ref: "#/components/parameters/Order"
+      responses:
+        "200":
+          description: Paginated list of products
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedProducts"
+        "400":
+          description: Invalid list parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    post:
+      tags: [Products]
+      summary: Create a product
+      description: |
+        **Required role:** `operator` or `admin`.
+      operationId: createProduct
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateProductRequest"
+      responses:
+        "201":
+          description: Product created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Product"
+        "400":
+          description: Invalid request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/products/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ProductId"
+
+    get:
+      tags: [Products]
+      summary: Get a product
+      description: |
+        **Required role:** `viewer`, `operator`, or `admin`.
+
+        Returns a single product by ID.
+      operationId: getProduct
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Product details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Product"
+        "400":
+          description: Invalid product ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    patch:
+      tags: [Products]
+      summary: Update a product
+      description: |
+        **Required role:** `operator` or `admin`.
+
+        Partial update: only keys present in the JSON body are changed. Omitted keys keep their
+        current values. Set a nullable field to JSON `null` to clear it. An empty object returns
+        `400` with `no fields to update`.
+      operationId: updateProduct
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateProductRequest"
+      responses:
+        "200":
+          description: Product updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Product"
+        "400":
+          description: Invalid product ID or request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    delete:
+      tags: [Products]
+      summary: Delete a product
+      description: |
+        **Required role:** `operator` or `admin`.
+      operationId: deleteProduct
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Product deleted
+        "400":
+          description: Invalid product ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/policies:
+    get:
+      tags: [Policies]
+      summary: List policies
+      description: |
+        **Required role:** `viewer`, `operator`, or `admin`.
+      operationId: listPolicies
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/PolicySort"
+        - $ref: "#/components/parameters/Order"
+        - name: product_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: Filter policies by product
+      responses:
+        "200":
+          description: Paginated list of policies
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedPolicies"
+        "400":
+          description: Invalid list parameters or product_id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    post:
+      tags: [Policies]
+      summary: Create a policy
+      description: |
+        **Required role:** `operator` or `admin`.
+      operationId: createPolicy
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePolicyRequest"
+      responses:
+        "201":
+          description: Policy created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Policy"
+        "400":
+          description: Invalid request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/policies/{id}:
+    parameters:
+      - $ref: "#/components/parameters/PolicyId"
+
+    get:
+      tags: [Policies]
+      summary: Get a policy
+      description: |
+        **Required role:** `viewer`, `operator`, or `admin`.
+
+        Returns a single policy by ID.
+      operationId: getPolicy
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Policy details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Policy"
+        "400":
+          description: Invalid policy ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    patch:
+      tags: [Policies]
+      summary: Update a policy
+      description: |
+        **Required role:** `operator` or `admin`.
+
+        Partial update: only keys present in the JSON body are changed. Omitted keys keep their
+        current values. Set a nullable field to JSON `null` to clear it. An empty object returns
+        `400` with `no fields to update`.
+      operationId: updatePolicy
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdatePolicyRequest"
+      responses:
+        "200":
+          description: Policy updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Policy"
+        "400":
+          description: Invalid policy ID or request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    delete:
+      tags: [Policies]
+      summary: Delete a policy
+      description: |
+        **Required role:** `operator` or `admin`.
+      operationId: deletePolicy
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Policy deleted
+        "400":
+          description: Invalid policy ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/licenses/stats:
+    get:
+      tags: [Licenses]
+      summary: License status counts
+      description: |
+        **Required role:** `viewer`, `operator`, or `admin`.
+      operationId: getLicenseStats
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Aggregate license counts by status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LicenseStats"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/licenses:
+    get:
+      tags: [Licenses]
+      summary: List licenses
+      description: |
+        **Required role:** `viewer`, `operator`, or `admin`.
+      operationId: listLicenses
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/LicenseSort"
+        - $ref: "#/components/parameters/Order"
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [active, expired, revoked]
+          description: Filter licenses by status
+        - name: product_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: Filter licenses by product
+        - name: policy_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: Filter licenses by policy
+      responses:
+        "200":
+          description: Paginated list of licenses (raw keys are never returned)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedLicenses"
+        "400":
+          description: Invalid list parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    post:
+      tags: [Licenses]
+      summary: Create a license
+      description: |
+        Generates a new license key and returns it once in the response.
+        Only the key prefix is stored for display; the full key cannot be retrieved later.
+
+        **Required role:** `operator` or `admin`.
+      operationId: createLicense
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateLicenseRequest"
+      responses:
+        "201":
+          description: License created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LicenseCreated"
+        "400":
+          description: Invalid request body, missing label, or policy does not belong to product
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/licenses/{id}:
+    parameters:
+      - $ref: "#/components/parameters/LicenseId"
+
+    get:
+      tags: [Licenses]
+      summary: Get a license
+      description: |
+        **Required role:** `viewer`, `operator`, or `admin`.
+
+        Returns a single license by ID. The raw license key is not included (it is only
+        returned once at creation).
+      operationId: getLicense
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: License details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/License"
+        "400":
+          description: Invalid license ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    patch:
+      tags: [Licenses]
+      summary: Update a license
+      description: |
+        **Required role:** `operator` or `admin`.
+
+        Partial update: only keys present in the JSON body are changed. Omitted keys keep their
+        current values. Set a nullable field to JSON `null` to clear it. An empty object returns
+        `400` with `no fields to update`.
+      operationId: updateLicense
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateLicenseRequest"
+      responses:
+        "200":
+          description: License updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/License"
+        "400":
+          description: Invalid license ID, request body, empty patch, or invalid field value
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+    delete:
+      tags: [Licenses]
+      summary: Delete a license
+      description: |
+        **Required role:** `operator` or `admin`.
+      operationId: deleteLicense
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: License deleted
+        "400":
+          description: Invalid license ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/licenses/{id}/revoke:
+    parameters:
+      - $ref: "#/components/parameters/LicenseId"
+    patch:
+      tags: [Licenses]
+      summary: Revoke a license
+      description: |
+        Revoked licenses fail validation immediately.
+
+        **Required role:** `operator` or `admin`.
+      operationId: revokeLicense
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: License revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/License"
+        "400":
+          description: Invalid license ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/licenses/{id}/unrevoke:
+    parameters:
+      - $ref: "#/components/parameters/LicenseId"
+    patch:
+      tags: [Licenses]
+      summary: Unrevoke a license
+      description: |
+        Clears the license `revoked` flag so validation succeeds again. This does not create a
+        machine activation or set `activated_at` (those are separate: machine seats via
+        validation fingerprints, and first-validation policy via `activated_at`).
+
+        **Required role:** `operator` or `admin`.
+      operationId: unrevokeLicense
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: License unrevoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/License"
+        "400":
+          description: Invalid license ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/machines:
+    get:
+      tags: [Machines]
+      summary: List devices across licenses
+      description: |
+        **Required role:** `viewer`, `operator`, or `admin`.
+
+        Returns a paginated list of device activations across all licenses, including the associated
+        license label, key prefix, and product. Use `status=active` or `status=released` to filter
+        by activation state.
+      operationId: listManagedMachines
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/ManagedMachineSort"
+        - $ref: "#/components/parameters/Order"
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [active, released]
+      responses:
+        "200":
+          description: Paginated devices
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedManagedMachines"
+        "400":
+          description: Invalid query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/licenses/{id}/machines:
+    parameters:
+      - $ref: "#/components/parameters/LicenseId"
+    get:
+      tags: [Licenses]
+      summary: List machines for a license
+      description: |
+        **Required role:** `viewer`, `operator`, or `admin`.
+
+        Returns paginated machine activations for the license. Use `status=active` or
+        `status=released` to filter by activation state.
+      operationId: listLicenseMachines
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/MachineSort"
+        - $ref: "#/components/parameters/Order"
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [active, released]
+      responses:
+        "200":
+          description: Paginated machines
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedLicenseMachines"
+        "400":
+          description: Invalid license ID or query parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/licenses/{id}/machines/{machine_id}:
+    parameters:
+      - $ref: "#/components/parameters/LicenseId"
+      - name: machine_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      tags: [Licenses]
+      summary: Rename a license machine
+      description: |
+        **Required role:** `operator` or `admin`.
+      operationId: updateLicenseMachine
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateLicenseMachineRequest"
+      responses:
+        "200":
+          description: Updated machine
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LicenseMachine"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+    delete:
+      tags: [Licenses]
+      summary: Release a license machine
+      description: |
+        **Required role:** `operator` or `admin`.
+
+        Soft-deactivates the machine and frees one activation slot.
+      operationId: releaseLicenseMachine
+      security:
+        - sessionAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Released machine
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LicenseMachine"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/validate:
+    post:
+      tags: [Validation]
+      summary: Validate a license key
+      description: |
+        Public endpoint. Returns HTTP 200 with a `ValidationResult` when the request is allowed,
+        even when the key is invalid. Invalid keys include a `reason` field from the frozen
+        `ValidationReason` enum.
+
+        This envelope is intentional and frozen before v1.0: `/validate` is a soft check that
+        clients poll via `valid` and `reason`. `/registry-credentials` uses the same validation
+        logic but returns HTTP 403 with `{ "error": "<reason>" }` because issuing Harbor credentials
+        is a privileged side effect. Rate-limited requests return HTTP 429.
+      operationId: validateLicense
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ValidateRequest"
+      responses:
+        "200":
+          description: Validation result (including invalid keys)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationResult"
+              examples:
+                valid:
+                  summary: Valid license
+                  value:
+                    valid: true
+                    product: acme-widget
+                    policy: 30-day trial
+                    activation_count: 1
+                    max_activations: 2
+                grace_period:
+                  summary: Valid within policy grace period after expiry
+                  value:
+                    valid: true
+                    in_grace_period: true
+                    expires_at: "2026-01-01T00:00:00Z"
+                    product: acme-widget
+                    policy: 30-day trial
+                not_found:
+                  summary: License key not found
+                  value:
+                    valid: false
+                    reason: not_found
+                expired:
+                  summary: License has expired (past grace period)
+                  value:
+                    valid: false
+                    reason: expired
+                    expires_at: "2026-01-01T00:00:00Z"
+                revoked:
+                  summary: License has been revoked
+                  value:
+                    valid: false
+                    reason: revoked
+                    product: acme-widget
+                    policy: 30-day trial
+                product_mismatch:
+                  summary: Product code does not match the license
+                  value:
+                    valid: false
+                    reason: product_mismatch
+                    product: acme-widget
+                    policy: 30-day trial
+                fingerprint_required:
+                  summary: Machine fingerprint required for activation-limited license
+                  value:
+                    valid: false
+                    reason: fingerprint_required
+                    product: acme-widget
+                    policy: One Seat
+                    max_activations: 1
+                activation_limit:
+                  summary: Max concurrent machine activations reached
+                  value:
+                    valid: false
+                    reason: activation_limit
+                    activation_count: 2
+                    max_activations: 2
+        "400":
+          description: Invalid request body or missing key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security: []
+
+  /api/v1/registry-credentials:
+    post:
+      tags: [Registry]
+      summary: Issue Harbor registry credentials
+      description: |
+        Public endpoint. Available only when `OPENLICENSD_HARBOR_ENABLED=true`.
+        When disabled, the route is not registered and requests return 404.
+
+        Validates the license key and, if valid, creates a short-lived Harbor
+        robot account with pull access to the configured projects.
+
+        Invalid licenses return HTTP 403 with `{ "error": "<reason>" }` instead of the
+        `/validate` HTTP 200 + `reason` envelope. The `error` value uses the same frozen
+        `ValidationReason` codes, plus `invalid` as a defensive fallback when the server
+        cannot determine a specific reason.
+      operationId: registryCredentials
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ValidateRequest"
+      responses:
+        "200":
+          description: Registry credentials issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegistryCredentials"
+        "400":
+          description: Invalid request body or missing key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/RequestEntityTooLarge"
+        "403":
+          description: |
+            Invalid license. The `error` field carries a `ValidationReason` code (same codes
+            as `/validate` `reason`), or `invalid` when no specific reason is available.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                not_found:
+                  value:
+                    error: not_found
+                expired:
+                  value:
+                    error: expired
+                revoked:
+                  value:
+                    error: revoked
+                product_mismatch:
+                  value:
+                    error: product_mismatch
+                fingerprint_required:
+                  value:
+                    error: fingerprint_required
+                activation_limit:
+                  value:
+                    error: activation_limit
+                invalid:
+                  value:
+                    error: invalid
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+        "502":
+          description: Harbor API failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: failed to issue registry credentials
+      security: []
+
+components:
+  securitySchemes:
+    sessionAuth:
+      type: apiKey
+      in: cookie
+      name: openlicensd_session
+      description: |
+        Session cookie obtained from `POST /api/v1/auth/login` or OIDC SSO.
+        Unsafe methods (POST, PATCH, DELETE) also require the `X-CSRF-Token` header
+        set to the value of the `openlicensd_csrf` cookie.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Scoped API token created via `POST /api/v1/api-tokens` (admin session required).
+        Present as `Authorization: Bearer <token>`. CSRF is not required for Bearer requests.
+
+  parameters:
+    LicenseId:
+      name: id
+      in: path
+      required: true
+      description: License UUID
+      schema:
+        type: string
+        format: uuid
+    ProductId:
+      name: id
+      in: path
+      required: true
+      description: Product UUID
+      schema:
+        type: string
+        format: uuid
+    PolicyId:
+      name: id
+      in: path
+      required: true
+      description: Policy UUID
+      schema:
+        type: string
+        format: uuid
+    UserId:
+      name: id
+      in: path
+      required: true
+      description: User UUID
+      schema:
+        type: string
+        format: uuid
+    ApiTokenId:
+      name: id
+      in: path
+      required: true
+      description: API token UUID
+      schema:
+        type: string
+        format: uuid
+    Page:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+      description: Page number (1-based)
+    PageSize:
+      name: page_size
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+      description: Number of items per page
+    Search:
+      name: search
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Case-insensitive search term
+    LicenseSort:
+      name: sort
+      in: query
+      required: false
+      schema:
+        type: string
+        enum:
+          - created_at
+          - label
+          - expires_at
+          - product_name
+          - policy_name
+          - last_validated_at
+          - validation_count
+          - activation_count
+          - max_activations
+        default: created_at
+      description: Sort field for licenses
+    ProductSort:
+      name: sort
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [created_at, updated_at, name, code]
+        default: created_at
+      description: Sort field for products
+    PolicySort:
+      name: sort
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [created_at, name, product_name, grace_period_days, max_activations]
+        default: created_at
+      description: Sort field for policies
+    MachineSort:
+      name: sort
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [created_at, first_seen_at, last_seen_at, validation_count, fingerprint]
+        default: created_at
+      description: Sort field for license machines
+    ManagedMachineSort:
+      name: sort
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [display_name, first_seen_at, last_seen_at, validation_count, fingerprint, license_label, license_key_prefix, product_name]
+        default: last_seen_at
+      description: Sort field for the cross-license device list
+    UserSort:
+      name: sort
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [created_at, updated_at, name, email, role, last_login_at]
+        default: created_at
+      description: Sort field for users
+    ApiTokenSort:
+      name: sort
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [created_at, updated_at, name, role, last_used_at, expires_at]
+        default: created_at
+      description: Sort field for API tokens
+    AuditEventSort:
+      name: sort
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [occurred_at, action, resource_type, actor_name]
+        default: occurred_at
+      description: Sort field for audit events
+    AuditEventAction:
+      name: action
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Filter by action (e.g. product.create, license.revoke)
+    AuditEventResourceType:
+      name: resource_type
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Filter by resource type (e.g. product, license, user)
+    AuditEventActorUserID:
+      name: actor_user_id
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+      description: Filter by actor user ID (session-authenticated actions only)
+    AuditEventFrom:
+      name: from
+      in: query
+      required: false
+      schema:
+        type: string
+        format: date-time
+      description: Include events at or after this RFC3339 timestamp
+    AuditEventTo:
+      name: to
+      in: query
+      required: false
+      schema:
+        type: string
+        format: date-time
+      description: Include events at or before this RFC3339 timestamp
+    Order:
+      name: order
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: [asc, desc]
+        default: desc
+      description: Sort direction
+
+  responses:
+    Unauthorized:
+      description: Missing or invalid authentication
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            invalid_session:
+              value:
+                error: invalid session
+            invalid_api_token:
+              value:
+                error: invalid api token
+            unauthorized:
+              value:
+                error: unauthorized
+            missing_csrf:
+              value:
+                error: missing csrf token
+            invalid_csrf:
+              value:
+                error: invalid csrf token
+    Forbidden:
+      description: Insufficient role
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: forbidden
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            license:
+              value:
+                error: license not found
+            product:
+              value:
+                error: product not found
+            policy:
+              value:
+                error: policy not found
+            user:
+              value:
+                error: user not found
+    Conflict:
+      description: Resource conflict (unique constraint or referential integrity violation)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: resource is referenced by other records
+    RequestEntityTooLarge:
+      description: Request body exceeds configured size limit
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: request body too large
+    InternalError:
+      description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    GatewayTimeout:
+      description: Request deadline exceeded
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: request timeout
+    TooManyRequests:
+      description: Rate limit exceeded
+      headers:
+        Retry-After:
+          description: Seconds until the client may retry
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: rate limit exceeded
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Human-readable error message
+
+    Role:
+      type: string
+      enum: [admin, operator, viewer]
+      description: User role for RBAC
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: admin@example.com
+        password:
+          type: string
+          format: password
+
+    LoginResponse:
+      type: object
+      required: [user]
+      properties:
+        user:
+          $ref: "#/components/schemas/AuthUser"
+
+    AuthUser:
+      type: object
+      required: [id, email, name, role, auth_provider, has_password]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        role:
+          $ref: "#/components/schemas/Role"
+        auth_provider:
+          type: string
+          example: local
+        has_password:
+          type: boolean
+          description: Whether the account has a local password (false for OIDC-only accounts)
+        picture_url:
+          type: ["string", "null"]
+          format: uri
+          description: Profile photo URL from the OIDC provider (when available)
+
+    SessionCurrentUser:
+      allOf:
+        - $ref: "#/components/schemas/AuthUser"
+        - type: object
+          required: [auth_method, server_version]
+          properties:
+            auth_method:
+              type: string
+              const: session
+            server_version:
+              type: string
+              description: Server build version ("dev" for unreleased builds)
+              example: v0.2.0
+
+    APITokenCurrentUser:
+      type: object
+      required: [auth_method, name, role, token_id, server_version]
+      properties:
+        auth_method:
+          type: string
+          const: api_token
+        name:
+          type: string
+          description: API token display name
+        role:
+          $ref: "#/components/schemas/Role"
+        token_id:
+          type: string
+          format: uuid
+        server_version:
+          type: string
+          description: Server build version ("dev" for unreleased builds)
+          example: v0.2.0
+
+    CurrentUser:
+      oneOf:
+        - $ref: "#/components/schemas/SessionCurrentUser"
+        - $ref: "#/components/schemas/APITokenCurrentUser"
+      discriminator:
+        propertyName: auth_method
+        mapping:
+          session: "#/components/schemas/SessionCurrentUser"
+          api_token: "#/components/schemas/APITokenCurrentUser"
+
+    User:
+      type: object
+      required: [id, email, name, role, auth_provider, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        role:
+          $ref: "#/components/schemas/Role"
+        auth_provider:
+          type: string
+          example: local
+          description: Authentication provider (`local` or `oidc`)
+        disabled_at:
+          type: string
+          format: date-time
+          description: Present when the account is disabled; omitted otherwise
+        last_login_at:
+          type: string
+          format: date-time
+          description: Last successful login time; omitted when the user has never logged in
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    PaginatedUsers:
+      type: object
+      required: [items, page, page_size, total, total_pages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/User"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        total_pages:
+          type: integer
+
+    ApiToken:
+      type: object
+      required: [id, name, token_prefix, role, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        token_prefix:
+          type: string
+          description: Display prefix of the token (full value shown only at creation)
+        role:
+          $ref: "#/components/schemas/Role"
+        created_by:
+          type: ["string", "null"]
+          format: uuid
+          description: Admin user who created the token (audit reference)
+        last_used_at:
+          type: ["string", "null"]
+          format: date-time
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+        revoked_at:
+          type: ["string", "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ApiTokenWithSecret:
+      allOf:
+        - $ref: "#/components/schemas/ApiToken"
+        - type: object
+          required: [token]
+          properties:
+            token:
+              type: string
+              description: Raw bearer token (shown exactly once)
+
+    PaginatedApiTokens:
+      type: object
+      required: [items, page, page_size, total, total_pages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApiToken"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        total_pages:
+          type: integer
+
+    CreateApiTokenRequest:
+      type: object
+      required: [name, role]
+      properties:
+        name:
+          type: string
+          description: Unique display name for the token
+        role:
+          $ref: "#/components/schemas/Role"
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Optional expiration time (RFC3339); omit for no expiration
+
+    AuditEvent:
+      type: object
+      required:
+        - id
+        - occurred_at
+        - action
+        - resource_type
+        - actor_name
+        - actor_role
+        - auth_method
+        - request_method
+        - request_path
+        - response_status
+      properties:
+        id:
+          type: string
+          format: uuid
+        occurred_at:
+          type: string
+          format: date-time
+        action:
+          type: string
+          description: Action identifier (e.g. product.create, user.disable)
+        resource_type:
+          type: string
+        resource_id:
+          type: ["string", "null"]
+          format: uuid
+        resource_label:
+          type: ["string", "null"]
+        actor_user_id:
+          type: ["string", "null"]
+          format: uuid
+        actor_token_id:
+          type: ["string", "null"]
+          format: uuid
+        actor_name:
+          type: string
+        actor_email:
+          type: ["string", "null"]
+        actor_token_prefix:
+          type: ["string", "null"]
+          description: Display prefix for API token actors (e.g. olsd_abcd1234)
+        actor_role:
+          $ref: "#/components/schemas/Role"
+        auth_method:
+          type: string
+          enum: [session, api_token]
+        client_ip:
+          type: ["string", "null"]
+        user_agent:
+          type: ["string", "null"]
+        request_id:
+          type: ["string", "null"]
+        request_method:
+          type: string
+        request_path:
+          type: string
+        response_status:
+          type: integer
+        metadata:
+          type: ["object", "null"]
+          additionalProperties: true
+
+    PaginatedAuditEvents:
+      type: object
+      required: [items, page, page_size, total, total_pages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditEvent"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        total_pages:
+          type: integer
+
+    CreateUserRequest:
+      type: object
+      required: [email, name, password, role]
+      properties:
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        password:
+          type: string
+          format: password
+          minLength: 8
+          description: Password (minimum 8 characters)
+        role:
+          $ref: "#/components/schemas/Role"
+
+    UpdateUserRequest:
+      type: object
+      required: [email, name, role]
+      properties:
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        role:
+          $ref: "#/components/schemas/Role"
+
+    SetUserPasswordRequest:
+      type: object
+      required: [password]
+      properties:
+        password:
+          type: string
+          format: password
+          minLength: 8
+          description: New password (minimum 8 characters)
+
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, password]
+      properties:
+        current_password:
+          type: string
+          format: password
+        password:
+          type: string
+          format: password
+          minLength: 8
+          description: New password (minimum 8 characters)
+
+    AuthProviders:
+      type: object
+      required: [local, oidc]
+      properties:
+        local:
+          type: boolean
+          description: Whether email/password login is enabled
+        oidc:
+          type: boolean
+          description: Whether OIDC SSO is enabled
+        oidc_name:
+          type: string
+          description: SSO button label (present when oidc is true)
+        oidc_login_url:
+          type: string
+          description: URL to start OIDC login (present when oidc is true)
+
+    CreateLicenseRequest:
+      type: object
+      required: [label, product_id, policy_id]
+      properties:
+        label:
+          type: string
+          description: Human-readable label for the license
+          example: Acme Corp
+        product_id:
+          type: string
+          format: uuid
+        policy_id:
+          type: string
+          format: uuid
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Optional override of the policy-derived expiration time.
+        max_activations:
+          type: ["integer", "null"]
+          description: Optional override of the policy-derived activation limit.
+
+    CreateProductRequest:
+      type: object
+      required: [name, code]
+      properties:
+        name:
+          type: string
+          example: Acme Widget Pro
+        code:
+          type: string
+          description: Stable machine identifier sent by clients during validation
+          example: acme-widget
+        description:
+          type: ["string", "null"]
+
+    UpdateProductRequest:
+      type: object
+      minProperties: 1
+      properties:
+        name:
+          type: string
+          description: Omitted keys are left unchanged. Empty string is rejected.
+        code:
+          type: string
+          description: Omitted keys are left unchanged. Empty string is rejected.
+        description:
+          type: ["string", "null"]
+          description: Omitted to keep the current value. Set to `null` to clear.
+
+    CreatePolicyRequest:
+      type: object
+      required: [product_id, name]
+      properties:
+        product_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: 30-day trial
+        description:
+          type: ["string", "null"]
+        duration_days:
+          type: ["integer", "null"]
+          description: Null for perpetual policies
+        expiration_basis:
+          type: string
+          enum: [on_creation, on_first_validation]
+          default: on_creation
+        grace_period_days:
+          type: integer
+          default: 0
+        max_activations:
+          type: ["integer", "null"]
+          description: Maximum concurrent machine activations; null for unlimited (subject to a 1000-machine ceiling per license)
+
+    UpdatePolicyRequest:
+      type: object
+      minProperties: 1
+      description: >
+        Updates the policy row only. `grace_period_days`, `duration_days`, and `expiration_basis`
+        are read live from the joined policy on validation and can affect existing licenses.
+        `max_activations` is not backfilled to existing licenses (only new licenses pick up the
+        updated default).
+      properties:
+        name:
+          type: string
+          description: Omitted keys are left unchanged. Empty string is rejected. Live in license list and validation responses.
+        description:
+          type: ["string", "null"]
+          description: Omitted to keep the current value. Set to `null` to clear.
+        duration_days:
+          type: ["integer", "null"]
+          description: Omitted to keep the current value. Set to `null` for a perpetual policy. Live for licenses whose `expires_at` is still unset (`on_first_validation` pending).
+        expiration_basis:
+          type: string
+          enum: [on_creation, on_first_validation]
+          description: Omitted to keep the current value. Cannot be set to `null`. Live for licenses whose `expires_at` is still unset.
+        grace_period_days:
+          type: integer
+          description: Omitted to keep the current value. Cannot be set to `null`. Live on every validation; edits affect existing licenses immediately.
+        max_activations:
+          type: ["integer", "null"]
+          description: Omitted to keep the current value. Set to `null` for unlimited activations (subject to a 1000-machine ceiling per license). Not backfilled to existing licenses; only affects new licenses created after the update.
+
+    Product:
+      type: object
+      required: [id, name, code, description, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        code:
+          type: string
+        description:
+          type: ["string", "null"]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    PaginatedProducts:
+      type: object
+      required: [items, page, page_size, total, total_pages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Product"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        total_pages:
+          type: integer
+
+    Policy:
+      type: object
+      required:
+        - id
+        - product_id
+        - product_name
+        - name
+        - description
+        - duration_days
+        - expiration_basis
+        - grace_period_days
+        - max_activations
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        product_id:
+          type: string
+          format: uuid
+        product_name:
+          type: string
+        name:
+          type: string
+        description:
+          type: ["string", "null"]
+        duration_days:
+          type: ["integer", "null"]
+          description: Null for perpetual policies. Live for licenses whose `expires_at` is still unset.
+        expiration_basis:
+          type: string
+          enum: [on_creation, on_first_validation]
+          description: Live for licenses whose `expires_at` is still unset (`on_first_validation` pending).
+        grace_period_days:
+          type: integer
+          description: Read live from the joined policy on every validation.
+        max_activations:
+          type: ["integer", "null"]
+          description: Policy default for new licenses; null means unlimited (subject to a 1000-machine ceiling per license). Copied to `licenses.max_activations` at create and not backfilled on policy edit.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    PaginatedPolicies:
+      type: object
+      required: [items, page, page_size, total, total_pages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Policy"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        total_pages:
+          type: integer
+
+    UpdateLicenseRequest:
+      type: object
+      minProperties: 1
+      properties:
+        label:
+          type: string
+          example: Updated label
+          description: Omitted keys are left unchanged. Empty string is rejected.
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Omitted to keep the current value. Set to `null` for a key that never expires.
+        max_activations:
+          type: ["integer", "null"]
+          description: Omitted to keep the current value. Set to `null` for unlimited machine activations (subject to a 1000-machine ceiling per license).
+
+    License:
+      type: object
+      required:
+        - id
+        - label
+        - key_prefix
+        - product_id
+        - product_code
+        - product_name
+        - policy_id
+        - policy_name
+        - expires_at
+        - activated_at
+        - revoked
+        - created_at
+        - last_validated_at
+        - validation_count
+        - max_activations
+        - activation_count
+      properties:
+        id:
+          type: string
+          format: uuid
+        label:
+          type: string
+        key_prefix:
+          type: string
+          description: First group of the license key (for display only)
+          example: X4F9K
+        product_id:
+          type: string
+          format: uuid
+        product_code:
+          type: string
+        product_name:
+          type: string
+        policy_id:
+          type: string
+          format: uuid
+        policy_name:
+          type: string
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+        activated_at:
+          type: ["string", "null"]
+          format: date-time
+        revoked:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        last_validated_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Timestamp of the last successful validation; null when never validated successfully
+        validation_count:
+          type: integer
+          format: int64
+          description: Number of successful validations; failed lookups do not increment this counter
+        max_activations:
+          type: ["integer", "null"]
+          description: Snapshotted activation limit; null means unlimited (subject to a 1000-machine ceiling per license)
+        activation_count:
+          type: integer
+          format: int64
+          description: Number of active machines for this license
+        created_by:
+          type: string
+          format: uuid
+          description: ID of the user who created the license; omitted when unknown
+        created_by_name:
+          type: string
+          description: Display name of the creator; omitted when unknown
+        created_by_email:
+          type: string
+          format: email
+          description: Email of the creator; omitted when unknown
+
+    PaginatedLicenses:
+      type: object
+      required: [items, page, page_size, total, total_pages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/License"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        total_pages:
+          type: integer
+
+    LicenseStats:
+      type: object
+      required: [total, active, expired, revoked]
+      properties:
+        total:
+          type: integer
+          format: int64
+        active:
+          type: integer
+          format: int64
+        expired:
+          type: integer
+          format: int64
+        revoked:
+          type: integer
+          format: int64
+
+    LicenseCreated:
+      allOf:
+        - $ref: "#/components/schemas/License"
+        - type: object
+          required: [key]
+          properties:
+            key:
+              type: string
+              description: Full license key. Returned only once at creation.
+              example: X4F9K-7QP2M-3RH8N-BW6TG-YZ2CD
+
+    ValidateRequest:
+      type: object
+      required: [key]
+      properties:
+        key:
+          type: string
+          description: >-
+            Full license key. The server normalizes before hashing: trims whitespace,
+            uppercases, strips optional dashes, and maps ambiguous Crockford characters
+            (I/L to 1, O to 0) before re-inserting 5x5 groups.
+          example: X4F9K-7QP2M-3RH8N-BW6TG-YZ2CD
+        product:
+          type: string
+          description: Optional product code to enforce product scoping
+        fingerprint:
+          type: string
+          description: Stable machine identifier. Required when the license has a max activation limit.
+        hostname:
+          type: string
+          description: Optional display hostname sent by the client (untrusted)
+
+    ValidationReason:
+      type: string
+      enum: [not_found, expired, revoked, product_mismatch, fingerprint_required, activation_limit]
+      description: |
+        Frozen machine-readable rejection code. Returned in `ValidationResult.reason` on
+        POST /validate (HTTP 200) and mirrored in `Error.error` on POST /registry-credentials
+        (HTTP 403). Codes: `not_found` (key hash miss), `expired` (past expiry and grace period),
+        `revoked`, `product_mismatch` (optional product scoping), `fingerprint_required`
+        (activation-limited license without fingerprint), `activation_limit` (seat limit reached).
+
+    ValidationResult:
+      type: object
+      required: [valid]
+      properties:
+        valid:
+          type: boolean
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Expiration time of the matched license, when set
+        reason:
+          $ref: "#/components/schemas/ValidationReason"
+          description: Present when valid is false
+        product:
+          type: string
+          description: Product code for the matched license
+        policy:
+          type: string
+          description: Policy name for the matched license
+        in_grace_period:
+          type: boolean
+          description: True when the license is past expiry but still within the current policy grace period
+        activation_count:
+          type: integer
+          format: int64
+        max_activations:
+          type: ["integer", "null"]
+
+    UpdateLicenseMachineRequest:
+      type: object
+      properties:
+        name:
+          type: ["string", "null"]
+          description: Admin display name for the machine
+
+    LicenseMachine:
+      type: object
+      required:
+        - id
+        - license_id
+        - fingerprint
+        - display_name
+        - first_seen_at
+        - last_seen_at
+        - validation_count
+      properties:
+        id:
+          type: string
+          format: uuid
+        license_id:
+          type: string
+          format: uuid
+        fingerprint:
+          type: string
+        name:
+          type: ["string", "null"]
+        hostname:
+          type: ["string", "null"]
+        display_name:
+          type: string
+        first_seen_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+        last_seen_ip:
+          type: ["string", "null"]
+        validation_count:
+          type: integer
+          format: int64
+        deactivated_at:
+          type: ["string", "null"]
+          format: date-time
+        deactivated_by:
+          type: ["string", "null"]
+          format: uuid
+
+    ManagedMachine:
+      allOf:
+        - $ref: "#/components/schemas/LicenseMachine"
+        - type: object
+          required: [license_label, license_key_prefix, product_name]
+          properties:
+            license_label:
+              type: string
+            license_key_prefix:
+              type: string
+            product_name:
+              type: string
+
+    PaginatedManagedMachines:
+      type: object
+      required: [items, page, page_size, total, total_pages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ManagedMachine"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        total_pages:
+          type: integer
+
+    PaginatedLicenseMachines:
+      type: object
+      required: [items, page, page_size, total, total_pages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/LicenseMachine"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        total_pages:
+          type: integer
+
+    RegistryCredentials:
+      type: object
+      required: [registry, username, secret, expires_at]
+      properties:
+        registry:
+          type: string
+          description: Harbor registry host
+          example: harbor.example.com
+        username:
+          type: string
+          description: Robot account username
+          example: robot$myproject+openlicensd-x4f9k-123
+        secret:
+          type: string
+          description: Robot account secret
+        expires_at:
+          type: string
+          format: date-time
+          description: RFC3339 timestamp when credentials expire

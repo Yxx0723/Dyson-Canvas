@@ -1,0 +1,519 @@
+package config
+
+import (
+	"fmt"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type HarborConfig struct {
+	Enabled            bool
+	URL                string
+	AdminUsername      string
+	AdminPassword      string
+	Projects           []string
+	RobotDurationDays  int
+	RobotNamePrefix    string
+	InsecureSkipVerify bool
+	Debug              bool
+}
+
+type OIDCConfig struct {
+	Enabled      bool
+	IssuerURL    string
+	ClientID     string
+	ClientSecret string
+	RedirectURL  string
+	Scopes       []string
+	DefaultRole  string
+	ProviderName string
+	AdminEmails  []string
+}
+
+type BootstrapAdminConfig struct {
+	Email        string
+	Name         string
+	PasswordHash string
+}
+
+type RateLimitConfig struct {
+	Enabled                bool
+	Backend                string
+	FailOpen               bool
+	PublicPerMinute        int
+	PublicBurst            int
+	LoginPerMinute         int
+	LoginBurst             int
+	AuthenticatedPerMinute int
+	AuthenticatedBurst     int
+	IdleMinutes            int
+}
+
+type LogConfig struct {
+	Level  string
+	Format string
+}
+
+type MetricsConfig struct {
+	Enabled bool
+	Addr    string
+}
+
+type DatabaseConfig struct {
+	Host                    string
+	Port                    int
+	User                    string
+	Password                string
+	Name                    string
+	SSLMode                 string
+	Options                 string
+	MaxConns                int
+	MinConns                int
+	MaxConnIdleMinutes      int
+	StatementTimeoutSeconds int
+}
+
+type Config struct {
+	Addr                          string
+	DatabaseURL                   string
+	Database                      DatabaseConfig
+	BootstrapAdmin                BootstrapAdminConfig
+	RequestTimeoutSeconds         int
+	RequestBodyMaxBytes           int
+	SessionTTLHours               int
+	SessionCleanupIntervalMinutes int
+	AuditRetentionDays            int
+	AuditCleanupIntervalMinutes   int
+	CookieSecure                  bool
+	LocalLoginEnabled             bool
+	TrustedProxies                []string
+	Log                           LogConfig
+	Metrics                       MetricsConfig
+	RateLimit                     RateLimitConfig
+	Harbor                        HarborConfig
+	OIDC                          OIDCConfig
+}
+
+func Load() (*Config, error) {
+	env := newEnvReader()
+	database := loadDatabaseConfig(env)
+
+	cfg := &Config{
+		Addr:     getEnv("OPENLICENSD_ADDR", ":8080"),
+		Database: database,
+		BootstrapAdmin: BootstrapAdminConfig{
+			Email:        os.Getenv("OPENLICENSD_BOOTSTRAP_ADMIN_EMAIL"),
+			Name:         getEnv("OPENLICENSD_BOOTSTRAP_ADMIN_NAME", "Administrator"),
+			PasswordHash: os.Getenv("OPENLICENSD_BOOTSTRAP_ADMIN_PASSWORD_HASH"),
+		},
+		RequestTimeoutSeconds:         env.intEnv("OPENLICENSD_REQUEST_TIMEOUT_SECONDS", 30),
+		RequestBodyMaxBytes:           env.intEnv("OPENLICENSD_REQUEST_BODY_MAX_BYTES", 1048576),
+		SessionTTLHours:               env.intEnv("OPENLICENSD_SESSION_TTL_HOURS", 24),
+		SessionCleanupIntervalMinutes: env.intEnv("OPENLICENSD_SESSION_CLEANUP_INTERVAL_MINUTES", 60),
+		AuditRetentionDays:            env.intEnv("OPENLICENSD_AUDIT_RETENTION_DAYS", 0),
+		AuditCleanupIntervalMinutes:   env.intEnv("OPENLICENSD_AUDIT_CLEANUP_INTERVAL_MINUTES", 1440),
+		CookieSecure:                  env.boolEnv("OPENLICENSD_COOKIE_SECURE", true),
+		LocalLoginEnabled:             env.boolEnv("OPENLICENSD_LOCAL_LOGIN_ENABLED", true),
+		TrustedProxies:                parseCSV(os.Getenv("OPENLICENSD_TRUSTED_PROXIES")),
+		Log: LogConfig{
+			Level:  getEnv("OPENLICENSD_LOG_LEVEL", "info"),
+			Format: getEnv("OPENLICENSD_LOG_FORMAT", "json"),
+		},
+		Metrics: MetricsConfig{
+			Enabled: env.boolEnv("OPENLICENSD_METRICS_ENABLED", true),
+			Addr:    getEnv("OPENLICENSD_METRICS_ADDR", ":9090"),
+		},
+		RateLimit: RateLimitConfig{
+			Enabled:                env.boolEnv("OPENLICENSD_RATE_LIMIT_ENABLED", true),
+			Backend:                getEnv("OPENLICENSD_RATE_LIMIT_BACKEND", "memory"),
+			FailOpen:               env.boolEnv("OPENLICENSD_RATE_LIMIT_FAIL_OPEN", true),
+			PublicPerMinute:        env.intEnv("OPENLICENSD_RATE_LIMIT_PUBLIC_PER_MINUTE", 600),
+			PublicBurst:            env.intEnv("OPENLICENSD_RATE_LIMIT_PUBLIC_BURST", 60),
+			LoginPerMinute:         env.intEnv("OPENLICENSD_RATE_LIMIT_LOGIN_PER_MINUTE", 30),
+			LoginBurst:             env.intEnv("OPENLICENSD_RATE_LIMIT_LOGIN_BURST", 10),
+			AuthenticatedPerMinute: env.intEnv("OPENLICENSD_RATE_LIMIT_AUTHENTICATED_PER_MINUTE", 300),
+			AuthenticatedBurst:     env.intEnv("OPENLICENSD_RATE_LIMIT_AUTHENTICATED_BURST", 60),
+			IdleMinutes:            env.intEnv("OPENLICENSD_RATE_LIMIT_IDLE_MINUTES", 10),
+		},
+		Harbor: HarborConfig{
+			Enabled:            env.boolEnv("OPENLICENSD_HARBOR_ENABLED", false),
+			URL:                os.Getenv("OPENLICENSD_HARBOR_URL"),
+			AdminUsername:      os.Getenv("OPENLICENSD_HARBOR_ADMIN_USERNAME"),
+			AdminPassword:      os.Getenv("OPENLICENSD_HARBOR_ADMIN_PASSWORD"),
+			Projects:           parseCSV(os.Getenv("OPENLICENSD_HARBOR_PROJECTS")),
+			RobotDurationDays:  env.intEnv("OPENLICENSD_HARBOR_ROBOT_DURATION_DAYS", 1),
+			RobotNamePrefix:    getEnv("OPENLICENSD_HARBOR_ROBOT_NAME_PREFIX", "openlicensd"),
+			InsecureSkipVerify: env.boolEnv("OPENLICENSD_HARBOR_INSECURE_SKIP_VERIFY", false),
+			Debug:              env.boolEnv("OPENLICENSD_HARBOR_DEBUG", false),
+		},
+		OIDC: OIDCConfig{
+			Enabled:      env.boolEnv("OPENLICENSD_OIDC_ENABLED", false),
+			IssuerURL:    os.Getenv("OPENLICENSD_OIDC_ISSUER_URL"),
+			ClientID:     os.Getenv("OPENLICENSD_OIDC_CLIENT_ID"),
+			ClientSecret: os.Getenv("OPENLICENSD_OIDC_CLIENT_SECRET"),
+			RedirectURL:  os.Getenv("OPENLICENSD_OIDC_REDIRECT_URL"),
+			Scopes:       parseOIDCScopes(os.Getenv("OPENLICENSD_OIDC_SCOPES")),
+			DefaultRole:  getEnv("OPENLICENSD_OIDC_DEFAULT_ROLE", "viewer"),
+			ProviderName: getEnv("OPENLICENSD_OIDC_PROVIDER_NAME", "SSO"),
+			AdminEmails:  parseLowerCSV(os.Getenv("OPENLICENSD_OIDC_ADMIN_EMAILS")),
+		},
+	}
+
+	if err := env.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := cfg.Database.validateConnection(); err != nil {
+		return nil, err
+	}
+	cfg.DatabaseURL = cfg.Database.ConnectionString()
+	if cfg.RequestTimeoutSeconds < 0 {
+		return nil, fmt.Errorf("OPENLICENSD_REQUEST_TIMEOUT_SECONDS must be 0 or greater")
+	}
+	if cfg.RequestBodyMaxBytes < 1 {
+		return nil, fmt.Errorf("OPENLICENSD_REQUEST_BODY_MAX_BYTES must be at least 1")
+	}
+	if cfg.SessionTTLHours < 1 {
+		return nil, fmt.Errorf("OPENLICENSD_SESSION_TTL_HOURS must be at least 1")
+	}
+	if cfg.SessionCleanupIntervalMinutes < 0 {
+		return nil, fmt.Errorf("OPENLICENSD_SESSION_CLEANUP_INTERVAL_MINUTES must be 0 or greater")
+	}
+	if cfg.AuditRetentionDays < 0 {
+		return nil, fmt.Errorf("OPENLICENSD_AUDIT_RETENTION_DAYS must be 0 or greater")
+	}
+	if cfg.AuditCleanupIntervalMinutes < 0 {
+		return nil, fmt.Errorf("OPENLICENSD_AUDIT_CLEANUP_INTERVAL_MINUTES must be 0 or greater")
+	}
+	if cfg.AuditRetentionDays > 0 && cfg.AuditCleanupIntervalMinutes == 0 {
+		return nil, fmt.Errorf("OPENLICENSD_AUDIT_CLEANUP_INTERVAL_MINUTES must be greater than 0 when OPENLICENSD_AUDIT_RETENTION_DAYS is set")
+	}
+	if err := validateTrustedProxies(cfg.TrustedProxies); err != nil {
+		return nil, err
+	}
+	if err := cfg.Log.validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Metrics.validate(cfg.Addr); err != nil {
+		return nil, err
+	}
+	if err := cfg.Database.validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.RateLimit.validate(); err != nil {
+		return nil, err
+	}
+
+	if err := cfg.Harbor.validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.OIDC.validate(); err != nil {
+		return nil, err
+	}
+	if !cfg.LocalLoginEnabled && !cfg.OIDC.Enabled {
+		return nil, fmt.Errorf("at least one login method must be enabled: set OPENLICENSD_LOCAL_LOGIN_ENABLED or OPENLICENSD_OIDC_ENABLED")
+	}
+
+	return cfg, nil
+}
+
+func (c *Config) SessionCleanupInterval() time.Duration {
+	return time.Duration(c.SessionCleanupIntervalMinutes) * time.Minute
+}
+
+func (c *Config) AuditRetention() time.Duration {
+	return time.Duration(c.AuditRetentionDays) * 24 * time.Hour
+}
+
+func (c *Config) AuditCleanupInterval() time.Duration {
+	return time.Duration(c.AuditCleanupIntervalMinutes) * time.Minute
+}
+
+func (c *Config) AuditRetentionEnabled() bool {
+	return c.AuditRetentionDays > 0 && c.AuditCleanupIntervalMinutes > 0
+}
+
+func (c *Config) RequestTimeout() time.Duration {
+	return time.Duration(c.RequestTimeoutSeconds) * time.Second
+}
+
+func (c *Config) ReadTimeout() time.Duration {
+	const readHeaderTimeout = 10 * time.Second
+	if d := c.RequestTimeout(); d > 0 {
+		return d + readHeaderTimeout
+	}
+	return 60 * time.Second
+}
+
+func (o OIDCConfig) IsAdminEmail(email string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(email))
+	for _, admin := range o.AdminEmails {
+		if admin == normalized {
+			return true
+		}
+	}
+	return false
+}
+
+func (d DatabaseConfig) validate() error {
+	if err := d.validateConnection(); err != nil {
+		return err
+	}
+	if d.MaxConns < 0 {
+		return fmt.Errorf("OPENLICENSD_DATABASE_MAX_CONNS must be 0 or greater")
+	}
+	if d.MinConns < 0 {
+		return fmt.Errorf("OPENLICENSD_DATABASE_MIN_CONNS must be 0 or greater")
+	}
+	if d.MaxConnIdleMinutes < 0 {
+		return fmt.Errorf("OPENLICENSD_DATABASE_MAX_CONN_IDLE_MINUTES must be 0 or greater")
+	}
+	if d.StatementTimeoutSeconds < 0 {
+		return fmt.Errorf("OPENLICENSD_DATABASE_STATEMENT_TIMEOUT_SECONDS must be 0 or greater")
+	}
+	if d.MaxConns > 0 && d.MinConns > d.MaxConns {
+		return fmt.Errorf("OPENLICENSD_DATABASE_MIN_CONNS must not exceed OPENLICENSD_DATABASE_MAX_CONNS")
+	}
+	return nil
+}
+
+func (m MetricsConfig) validate(apiAddr string) error {
+	if !m.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(m.Addr) == "" {
+		return fmt.Errorf("OPENLICENSD_METRICS_ADDR must not be empty when OPENLICENSD_METRICS_ENABLED is true")
+	}
+	if m.Addr == apiAddr {
+		return fmt.Errorf("OPENLICENSD_METRICS_ADDR must differ from OPENLICENSD_ADDR")
+	}
+	return nil
+}
+
+func (l LogConfig) validate() error {
+	switch strings.ToLower(l.Level) {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("OPENLICENSD_LOG_LEVEL must be debug, info, warn, or error")
+	}
+	switch strings.ToLower(l.Format) {
+	case "json", "text":
+	default:
+		return fmt.Errorf("OPENLICENSD_LOG_FORMAT must be json or text")
+	}
+	return nil
+}
+
+func (r RateLimitConfig) validate() error {
+	switch r.Backend {
+	case "memory", "postgres":
+	default:
+		return fmt.Errorf("OPENLICENSD_RATE_LIMIT_BACKEND must be memory or postgres")
+	}
+	if !r.Enabled {
+		return nil
+	}
+	if r.PublicPerMinute < 1 {
+		return fmt.Errorf("OPENLICENSD_RATE_LIMIT_PUBLIC_PER_MINUTE must be at least 1")
+	}
+	if r.PublicBurst < 1 {
+		return fmt.Errorf("OPENLICENSD_RATE_LIMIT_PUBLIC_BURST must be at least 1")
+	}
+	if r.LoginPerMinute < 1 {
+		return fmt.Errorf("OPENLICENSD_RATE_LIMIT_LOGIN_PER_MINUTE must be at least 1")
+	}
+	if r.LoginBurst < 1 {
+		return fmt.Errorf("OPENLICENSD_RATE_LIMIT_LOGIN_BURST must be at least 1")
+	}
+	if r.AuthenticatedPerMinute < 1 {
+		return fmt.Errorf("OPENLICENSD_RATE_LIMIT_AUTHENTICATED_PER_MINUTE must be at least 1")
+	}
+	if r.AuthenticatedBurst < 1 {
+		return fmt.Errorf("OPENLICENSD_RATE_LIMIT_AUTHENTICATED_BURST must be at least 1")
+	}
+	if r.IdleMinutes < 1 {
+		return fmt.Errorf("OPENLICENSD_RATE_LIMIT_IDLE_MINUTES must be at least 1")
+	}
+	return nil
+}
+
+func validateTrustedProxies(entries []string) error {
+	for _, entry := range entries {
+		if strings.Contains(entry, "/") {
+			if _, err := netip.ParsePrefix(entry); err != nil {
+				return fmt.Errorf("invalid OPENLICENSD_TRUSTED_PROXIES entry %q: %w", entry, err)
+			}
+			continue
+		}
+		if _, err := netip.ParseAddr(entry); err != nil {
+			return fmt.Errorf("invalid OPENLICENSD_TRUSTED_PROXIES entry %q: %w", entry, err)
+		}
+	}
+	return nil
+}
+
+func (h HarborConfig) validate() error {
+	if !h.Enabled {
+		return nil
+	}
+
+	if h.URL == "" {
+		return fmt.Errorf("OPENLICENSD_HARBOR_URL is required when OPENLICENSD_HARBOR_ENABLED is true")
+	}
+	if h.AdminUsername == "" {
+		return fmt.Errorf("OPENLICENSD_HARBOR_ADMIN_USERNAME is required when OPENLICENSD_HARBOR_ENABLED is true")
+	}
+	if h.AdminPassword == "" {
+		return fmt.Errorf("OPENLICENSD_HARBOR_ADMIN_PASSWORD is required when OPENLICENSD_HARBOR_ENABLED is true")
+	}
+	if len(h.Projects) == 0 {
+		return fmt.Errorf("OPENLICENSD_HARBOR_PROJECTS is required when OPENLICENSD_HARBOR_ENABLED is true")
+	}
+	if h.RobotDurationDays < 1 {
+		return fmt.Errorf("OPENLICENSD_HARBOR_ROBOT_DURATION_DAYS must be at least 1")
+	}
+	if h.RobotNamePrefix == "" {
+		return fmt.Errorf("OPENLICENSD_HARBOR_ROBOT_NAME_PREFIX must not be empty")
+	}
+
+	return nil
+}
+
+func (o OIDCConfig) validate() error {
+	if !o.Enabled {
+		return nil
+	}
+
+	if o.IssuerURL == "" {
+		return fmt.Errorf("OPENLICENSD_OIDC_ISSUER_URL is required when OPENLICENSD_OIDC_ENABLED is true")
+	}
+	if o.ClientID == "" {
+		return fmt.Errorf("OPENLICENSD_OIDC_CLIENT_ID is required when OPENLICENSD_OIDC_ENABLED is true")
+	}
+	if o.ClientSecret == "" {
+		return fmt.Errorf("OPENLICENSD_OIDC_CLIENT_SECRET is required when OPENLICENSD_OIDC_ENABLED is true")
+	}
+	if o.RedirectURL == "" {
+		return fmt.Errorf("OPENLICENSD_OIDC_REDIRECT_URL is required when OPENLICENSD_OIDC_ENABLED is true")
+	}
+	if !isValidRole(o.DefaultRole) {
+		return fmt.Errorf("OPENLICENSD_OIDC_DEFAULT_ROLE must be admin, operator, or viewer")
+	}
+	if o.ProviderName == "" {
+		return fmt.Errorf("OPENLICENSD_OIDC_PROVIDER_NAME must not be empty")
+	}
+
+	return nil
+}
+
+func isValidRole(role string) bool {
+	switch role {
+	case "admin", "operator", "viewer":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseOIDCScopes(value string) []string {
+	scopes := parseCSV(value)
+	if len(scopes) == 0 {
+		return []string{"openid", "profile", "email"}
+	}
+	return scopes
+}
+
+func parseLowerCSV(value string) []string {
+	parts := parseCSV(value)
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		out = append(out, strings.ToLower(part))
+	}
+	return out
+}
+
+type envReader struct {
+	err error
+}
+
+func newEnvReader() *envReader {
+	return &envReader{}
+}
+
+func (r *envReader) Err() error {
+	return r.err
+}
+
+func (r *envReader) boolEnv(key string, fallback bool) bool {
+	if r.err != nil {
+		return fallback
+	}
+	parsed, err := parseBoolEnv(key, fallback)
+	if err != nil {
+		r.err = err
+		return fallback
+	}
+	return parsed
+}
+
+func (r *envReader) intEnv(key string, fallback int) int {
+	if r.err != nil {
+		return fallback
+	}
+	parsed, err := parseIntEnv(key, fallback)
+	if err != nil {
+		r.err = err
+		return fallback
+	}
+	return parsed
+}
+
+func getEnv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func parseBoolEnv(key string, fallback bool) (bool, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(v)
+	if err != nil {
+		return fallback, fmt.Errorf("%s must be a boolean (true/false/1/0), got %q", key, v)
+	}
+	return parsed, nil
+}
+
+func parseIntEnv(key string, fallback int) (int, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback, fmt.Errorf("%s must be an integer, got %q", key, v)
+	}
+	return parsed, nil
+}
+
+func parseCSV(value string) []string {
+	if value == "" {
+		return nil
+	}
+
+	parts := strings.Split(value, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}

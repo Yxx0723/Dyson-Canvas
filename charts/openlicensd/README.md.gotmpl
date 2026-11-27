@@ -1,0 +1,75 @@
+{{ template "chart.header" . }}
+{{ template "chart.description" . }}
+
+{{ template "chart.badgesSection" . }}
+
+## Installing
+
+Requires an external **PostgreSQL 16+** database. The chart does not bundle a database. See [upgrade](https://github.com/alvarorg14/openlicensd/blob/main/docs/upgrade.md) and [backup and restore](https://github.com/alvarorg14/openlicensd/blob/main/docs/backup-restore.md) for operator-owned upgrade and backup procedures.
+
+```bash
+helm install openlicensd oci://ghcr.io/alvarorg14/charts/openlicensd \
+  --version X.Y.Z \
+  --namespace openlicensd \
+  --create-namespace \
+  --set config.bootstrapAdmin.email=admin@example.com \
+  --set config.database.host=postgres.example.com \
+  --set config.database.port=5432 \
+  --set config.database.name=openlicensd \
+  --set config.database.user=openlicensd \
+  --set config.database.sslmode=require \
+  --set secret.data.databasePassword='change-me' \
+  --set secret.data.bootstrapAdminPasswordHash='$2a$10$...'
+```
+
+Use an existing Secret:
+
+```bash
+helm install openlicensd oci://ghcr.io/alvarorg14/charts/openlicensd \
+  --namespace openlicensd \
+  --create-namespace \
+  --set secret.mode=existing \
+  --set secret.existingSecret=openlicensd-credentials
+```
+
+Use External Secrets Operator:
+
+```bash
+helm install openlicensd oci://ghcr.io/alvarorg14/charts/openlicensd \
+  --namespace openlicensd \
+  --create-namespace \
+  --set secret.mode=externalSecrets \
+  --set secret.externalSecrets.secretStoreRef.name=my-secret-store \
+  --set-json 'secret.externalSecrets.remoteRefs=[{"secretKey":"OPENLICENSD_DATABASE_PASSWORD","remoteRef":{"key":"openlicensd/database","property":"password"}},{"secretKey":"OPENLICENSD_BOOTSTRAP_ADMIN_PASSWORD_HASH","remoteRef":{"key":"openlicensd/admin","property":"passwordHash"}}]'
+```
+
+For local development, install from the chart source. Set `image.tag` — git `Chart.yaml` uses a `0.0.0-dev` placeholder:
+
+```bash
+helm install openlicensd ./charts/openlicensd \
+  --namespace openlicensd \
+  --create-namespace \
+  --set image.tag=X.Y.Z \
+  -f charts/openlicensd/ci/test-values.yaml
+```
+
+## Health probes
+
+The Deployment configures Kubernetes probes against the HTTP port:
+
+| Probe | Path | Purpose |
+|-------|------|---------|
+| Liveness | `/healthz` | Process is alive (no dependency checks) |
+| Readiness | `/readyz` | PostgreSQL is reachable |
+| Startup | `/readyz` | Allows migrations to finish before liveness begins |
+
+Liveness must not ping the database: a transient Postgres outage would restart pods instead of removing them from the load balancer. Readiness and startup use `/readyz`, which runs a lightweight `Store.Ping` with a 2-second timeout.
+
+## Umbrella charts
+
+This chart may be installed as a Helm dependency. Parent charts often set shared keys under `global`; `values.schema.json` accepts `global` for that case. Templates do not read `.Values.global`.
+
+{{ template "chart.valuesHeader" . }}
+{{ template "chart.valuesTable" . }}
+
+{{ template "helm-docs.versionFooter" . }}
